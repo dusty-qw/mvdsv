@@ -9,17 +9,20 @@ of the License, or (at your option) any later version.
 
 #ifndef CLIENTONLY
 #include "qwsvdef.h"
+#include <math.h>
 
 #ifdef MVD_PEXT1_SPRAYS
 
-#define SV_MAX_SPRAYS 64
-#define SV_MAX_SPRAY_IMAGES 64
+#define SV_MAX_SPRAYS spraynet_max_placements
+#define SV_MAX_SPRAY_IMAGES spraynet_cache_images
 #define SV_SPRAY_SEND_QUEUE 256
 #define SV_SPRAY_RECORD_QUEUE 1024
 #define SV_SPRAY_RELIABLE_RESERVE 256
 #define SV_SPRAY_LIVE_CHUNK_BYTES 512
 #define SV_SPRAY_RECORD_FRAME_RESERVE 4096
 #define SV_SPRAY_NEW_IMAGE_INTERVAL 10.0
+#define SV_SPRAY_MAX_HALF_SIZE 512.0f
+#define SV_SPRAY_MAX_DISTANCE 3072.0
 #define SV_SPRAY_HASH_OFFSET 14695981039346656037ULL
 #define SV_SPRAY_HASH_PRIME 1099511628211ULL
 
@@ -118,6 +121,17 @@ static sv_spray_sendqueue_t sv_spray_sendqueues[MAX_CLIENTS];
 static sv_spray_record_block_t sv_spray_record_queue[SV_SPRAY_RECORD_QUEUE];
 static int sv_spray_record_head;
 static int sv_spray_record_count;
+// Overflow recovery is a bounded snapshot, streamed ahead of later events.
+static sv_spray_t sv_spray_record_snapshot[SV_MAX_SPRAYS];
+static qbool sv_spray_record_snapshot_active;
+static qbool sv_spray_record_snapshot_clear;
+static int sv_spray_record_snapshot_index;
+static int sv_spray_record_snapshot_offset;
+static unsigned long long sv_spray_record_hashes[SV_MAX_SPRAY_IMAGES];
+static int sv_spray_record_hash_count;
+static unsigned long long sv_spray_snapshot_written[SV_MAX_SPRAYS];
+static int sv_spray_snapshot_written_count;
+static int sv_spray_image_next_evict;
 static unsigned long long sv_spray_client_hashes[MAX_CLIENTS][SV_MAX_SPRAY_IMAGES];
 static int sv_spray_client_hash_counts[MAX_CLIENTS];
 static double sv_spray_last_new_image_time[MAX_CLIENTS];
@@ -127,14 +141,20 @@ static unsigned long long SV_SprayHashBytes(const byte *pixels, int width, int h
 {
 	unsigned long long hash = SV_SPRAY_HASH_OFFSET;
 	int i;
-	unsigned int dimensions[2];
+	byte dimensions[8];
 
 	// FNV-1a is deliberately cheap: the hash is only a cache key for normalized
 	// RGBA bytes plus dimensions, not a trust or anti-cheat boundary.
-	dimensions[0] = (unsigned int)width;
-	dimensions[1] = (unsigned int)height;
+	dimensions[0] = (byte)(width & 0xff);
+	dimensions[1] = (byte)((width >> 8) & 0xff);
+	dimensions[2] = (byte)((width >> 16) & 0xff);
+	dimensions[3] = (byte)((width >> 24) & 0xff);
+	dimensions[4] = (byte)(height & 0xff);
+	dimensions[5] = (byte)((height >> 8) & 0xff);
+	dimensions[6] = (byte)((height >> 16) & 0xff);
+	dimensions[7] = (byte)((height >> 24) & 0xff);
 	for (i = 0; i < (int)sizeof(dimensions); ++i) {
-		hash ^= ((byte *)dimensions)[i];
+		hash ^= dimensions[i];
 		hash *= SV_SPRAY_HASH_PRIME;
 	}
 	for (i = 0; i < byte_count; ++i) {
@@ -151,14 +171,71 @@ static qbool SV_SprayValidImageSize(int width, int height, int byte_count)
 	return width > 0 && height > 0 && width <= spraynet_max_width && height <= spraynet_max_height && byte_count == width * height * spraynet_bpp;
 }
 
+static qbool SV_SprayValidVec3(const vec3_t v)
+{
+	return isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2]);
+}
+
+static qbool SV_SprayValidHalfSize(float half_size)
+{
+	return isfinite(half_size) && half_size > 0 && half_size <= SV_SPRAY_MAX_HALF_SIZE;
+}
+
 static qbool SV_SprayValidAlpha(float alpha)
 {
 	// Alpha is a normalized placement value. Invalid values are rejected rather
 	// than clamped so malformed clients cannot create ambiguous state.
-	return alpha >= 0 && alpha <= 1;
+	return isfinite(alpha) && alpha >= 0 && alpha <= 1;
 }
 
-static qbool SV_SprayNewImageAllowed(client_t *client)
+static qbool SV_SprayValidPlacement(client_t *client, vec3_t origin, vec3_t right, vec3_t up, float half_width, float half_height)
+{
+	vec3_t normal, eye;
+	trace_t trace;
+	double distance_squared = 0;
+	int x, y, i;
+
+	if (fabs(DotProduct(right, right) - 1) > 0.01f
+		|| fabs(DotProduct(up, up) - 1) > 0.01f
+		|| fabs(DotProduct(right, up)) > 0.01f) {
+		return false;
+	}
+	CrossProduct(right, up, normal);
+	VectorNormalize(normal);
+	VectorAdd(client->edict->v->origin, client->edict->v->view_ofs, eye);
+	for (i = 0; i < 3; ++i) {
+		double delta = (double)origin[i] - eye[i];
+		distance_squared += delta * delta;
+	}
+	if (distance_squared > SV_SPRAY_MAX_DISTANCE * SV_SPRAY_MAX_DISTANCE) {
+		return false;
+	}
+	trace = SV_Trace(eye, vec3_origin, vec3_origin, origin, MOVE_NOMONSTERS, client->edict);
+	if (trace.startsolid || trace.allsolid || trace.fraction < 1) {
+		return false;
+	}
+	// Match the client's footprint sampling, but check the authoritative world
+	// hull. Each point must lie immediately above the same facing world plane.
+	for (x = -4; x <= 4; ++x) {
+		for (y = -4; y <= 4; ++y) {
+			vec3_t point, start, end, delta;
+			VectorMA(origin, x * half_width / 4.0f, right, point);
+			VectorMA(point, y * half_height / 4.0f, up, point);
+			VectorMA(point, 2, normal, start);
+			VectorMA(point, -2, normal, end);
+			trace = SV_Trace(start, vec3_origin, vec3_origin, end, MOVE_NOMONSTERS, client->edict);
+			VectorSubtract(trace.endpos, point, delta);
+			if (trace.startsolid || trace.allsolid || trace.fraction == 1
+				|| trace.e.ent != sv.edicts || DotProduct(trace.plane.normal, normal) < 0.999f
+				|| fabs(DotProduct(delta, normal)) > 1.0f) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+static qbool SV_SprayNewImageAllowed(client_t *client, qbool record_time)
 {
 	int client_index = client - svs.clients;
 	double elapsed = curtime - sv_spray_last_new_image_time[client_index];
@@ -171,7 +248,9 @@ static qbool SV_SprayNewImageAllowed(client_t *client)
 		return false;
 	}
 
-	sv_spray_last_new_image_time[client_index] = curtime;
+	if (record_time) {
+		sv_spray_last_new_image_time[client_index] = curtime;
+	}
 	return true;
 }
 
@@ -262,20 +341,24 @@ static sv_spray_image_t *SV_SprayImageFind(unsigned long long hash)
 static sv_spray_image_t *SV_SprayImageAlloc(unsigned long long hash)
 {
 	int i;
+	sv_spray_image_t *slot;
 
 	for (i = 0; i < SV_MAX_SPRAY_IMAGES; ++i) {
 		if (!sv_spray_images[i].active) {
-			memset(&sv_spray_images[i], 0, sizeof(sv_spray_images[i]));
-			sv_spray_images[i].active = true;
-			sv_spray_images[i].hash = hash;
-			return &sv_spray_images[i];
+			slot = &sv_spray_images[i];
+			memset(slot, 0, sizeof(*slot));
+			slot->active = true;
+			slot->hash = hash;
+			return slot;
 		}
 	}
 
-	memset(&sv_spray_images[0], 0, sizeof(sv_spray_images[0]));
-	sv_spray_images[0].active = true;
-	sv_spray_images[0].hash = hash;
-	return &sv_spray_images[0];
+	slot = &sv_spray_images[sv_spray_image_next_evict % SV_MAX_SPRAY_IMAGES];
+	sv_spray_image_next_evict = (sv_spray_image_next_evict + 1) % SV_MAX_SPRAY_IMAGES;
+	memset(slot, 0, sizeof(*slot));
+	slot->active = true;
+	slot->hash = hash;
+	return slot;
 }
 
 static qbool SV_SprayClientKnowsHash(client_t *client, unsigned long long hash)
@@ -470,11 +553,56 @@ static void SV_SprayBroadcast(const sv_spray_t *spray)
 	}
 }
 
+static qbool SV_SprayHashInList(const unsigned long long *hashes, int count, unsigned long long hash)
+{
+	int i;
+	for (i = 0; i < count; ++i) {
+		if (hashes[i] == hash) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void SV_SprayRecordRememberHash(unsigned long long hash)
+{
+	if (SV_SprayHashInList(sv_spray_record_hashes, sv_spray_record_hash_count, hash)) {
+		return;
+	}
+	if (sv_spray_record_hash_count == SV_MAX_SPRAY_IMAGES) {
+		memmove(sv_spray_record_hashes, sv_spray_record_hashes + 1,
+			(SV_MAX_SPRAY_IMAGES - 1) * sizeof(sv_spray_record_hashes[0]));
+		--sv_spray_record_hash_count;
+	}
+	sv_spray_record_hashes[sv_spray_record_hash_count++] = hash;
+}
+
 static void SV_SprayRecordQueueClear(void)
 {
 	memset(sv_spray_record_queue, 0, sizeof(sv_spray_record_queue));
-	sv_spray_record_head = 0;
-	sv_spray_record_count = 0;
+	sv_spray_record_head = sv_spray_record_count = 0;
+	sv_spray_record_snapshot_active = false;
+	sv_spray_record_hash_count = 0;
+}
+
+static void SV_SprayRecordResync(void)
+{
+	int i;
+
+	SV_SprayRecordQueueClear();
+	memcpy(sv_spray_record_snapshot, sv_sprays, sizeof(sv_sprays));
+	sv_spray_record_snapshot_active = true;
+	sv_spray_record_snapshot_clear = true;
+	sv_spray_record_snapshot_index = 0;
+	sv_spray_record_snapshot_offset = -1;
+	sv_spray_snapshot_written_count = 0;
+	// Later queued events follow the complete snapshot. Its hashes are safe
+	// dictionary entries even before the snapshot has finished draining.
+	for (i = 0; i < SV_MAX_SPRAYS; ++i) {
+		if (sv_spray_record_snapshot[i].active) {
+			SV_SprayRecordRememberHash(sv_spray_record_snapshot[i].hash);
+		}
+	}
 }
 
 static void SV_SprayRecordQueueBlock(const byte *payload, int payload_len)
@@ -490,7 +618,8 @@ static void SV_SprayRecordQueueBlock(const byte *payload, int payload_len)
 		return;
 	}
 	if (sv_spray_record_count >= SV_SPRAY_RECORD_QUEUE) {
-		Con_Printf("SV_SprayRecordQueueBlock: spray demo queue overflow\n");
+		// Never drop a clear event: replace the backlog with current state.
+		SV_SprayRecordResync();
 		return;
 	}
 
@@ -525,7 +654,7 @@ static qbool SV_SprayRecordHiddenBlock(const byte *payload, int payload_len)
 	}
 
 	header.length = payload_len;
-	header.type_id = mvdhidden_spray;
+	header.type_id = LittleShort(mvdhidden_spray);
 	if (MVDWrite_HiddenBlockBegin(sizeof_mvdhidden_block_header_t_range0 + payload_len)) {
 		header.length = LittleLong(header.length);
 		MVD_SZ_Write(&header.length, sizeof(header.length));
@@ -536,16 +665,15 @@ static qbool SV_SprayRecordHiddenBlock(const byte *payload, int payload_len)
 	return false;
 }
 
-static void SV_SprayRecordBegin(const sv_spray_t *spray, qbool silent)
+static int SV_SprayBuildBeginPayload(const sv_spray_t *spray, qbool silent, byte *buffer, int buffer_size)
 {
-	byte buffer[1 + 2 + spraynet_hash_bytes + 2 + 2 + 4 + 12 * 4];
 	sizebuf_t msg;
 
 	// MVD hidden spray blocks reuse the same payload shape as svc_spray, minus
 	// the svc byte. Demos remain self-contained because pixels are recorded too.
 	memset(&msg, 0, sizeof(msg));
 	msg.data = buffer;
-	msg.maxsize = sizeof(buffer);
+	msg.maxsize = buffer_size;
 	MSG_WriteByte(&msg, silent ? spraynet_begin_silent : spraynet_begin);
 	MSG_WriteShort(&msg, spray->id);
 	MSG_WriteLong(&msg, (int)(spray->hash & 0xffffffffULL));
@@ -568,42 +696,90 @@ static void SV_SprayRecordBegin(const sv_spray_t *spray, qbool silent)
 	MSG_WriteFloat(&msg, spray->half_width);
 	MSG_WriteFloat(&msg, spray->half_height);
 	MSG_WriteFloat(&msg, spray->alpha);
-	SV_SprayRecordQueueBlock(msg.data, msg.cursize);
+	return msg.cursize;
 }
 
-static void SV_SprayRecordPixels(int id, const byte *pixels, int byte_count)
+static void SV_SprayRecordPlacementDirect(const sv_spray_t *spray, qbool silent, qbool include_pixels)
 {
+	byte begin_buf[1 + 2 + spraynet_hash_bytes + 2 + 2 + 4 + 12 * 4];
+	int begin_len;
 	int offset = 0;
 
-	while (offset < byte_count) {
+	if (!spray || !spray->active || !sv.mvdrecording) {
+		return;
+	}
+
+	begin_len = SV_SprayBuildBeginPayload(spray, silent, begin_buf, sizeof(begin_buf));
+	SV_WriteRecordMVDHiddenBlock(mvdhidden_spray, begin_buf, begin_len);
+
+	if (!include_pixels) {
+		return;
+	}
+
+	while (offset < spray->byte_count) {
 		byte buffer[1 + 2 + 4 + 2 + spraynet_chunk_bytes];
 		sizebuf_t msg;
-		int chunk = min(spraynet_chunk_bytes, byte_count - offset);
+		int chunk = min(spraynet_chunk_bytes, spray->byte_count - offset);
 
 		memset(&msg, 0, sizeof(msg));
 		msg.data = buffer;
 		msg.maxsize = sizeof(buffer);
 		MSG_WriteByte(&msg, spraynet_pixels);
-		MSG_WriteShort(&msg, id);
+		MSG_WriteShort(&msg, spray->id);
 		MSG_WriteLong(&msg, offset);
 		MSG_WriteShort(&msg, chunk);
-		SZ_Write(&msg, pixels + offset, chunk);
-		SV_SprayRecordQueueBlock(msg.data, msg.cursize);
+		SZ_Write(&msg, spray->pixels + offset, chunk);
+		SV_WriteRecordMVDHiddenBlock(mvdhidden_spray, msg.data, msg.cursize);
 		offset += chunk;
 	}
 }
 
 static void SV_SprayRecordPlacement(const sv_spray_t *spray, qbool silent)
 {
-	if (!spray || !spray->active) {
+	byte begin_buf[1 + 2 + spraynet_hash_bytes + 2 + 2 + 4 + 12 * 4];
+	int begin_len;
+	int pixel_blocks;
+	qbool include_pixels;
+	int offset = 0;
+
+	if (!spray || !spray->active || !sv.mvdrecording) {
 		return;
 	}
 
-	// Demo/QTV streams must be self-contained. Always record the placement
-	// metadata plus the full image payload, even when live clients/server caches
-	// could have used only the hash.
-	SV_SprayRecordBegin(spray, silent);
-	SV_SprayRecordPixels(spray->id, spray->pixels, spray->byte_count);
+	// Ensure the entire spray (begin + all pixel chunks) fits atomically in
+	// the record queue so we never emit a truncated spray into the MVD stream.
+	include_pixels = !SV_SprayHashInList(sv_spray_record_hashes, sv_spray_record_hash_count, spray->hash);
+	pixel_blocks = include_pixels ? (spray->byte_count + spraynet_chunk_bytes - 1) / spraynet_chunk_bytes : 0;
+	if (sv_spray_record_count + 1 + pixel_blocks > SV_SPRAY_RECORD_QUEUE) {
+		SV_SprayRecordResync();
+		return;
+	}
+
+	// The recording dictionary is independent of live clients. New destinations
+	// receive a snapshot and reset the shared dictionary before it is reused.
+	begin_len = SV_SprayBuildBeginPayload(spray, silent, begin_buf, sizeof(begin_buf));
+	SV_SprayRecordQueueBlock(begin_buf, begin_len);
+	if (!include_pixels) {
+		return;
+	}
+	SV_SprayRecordRememberHash(spray->hash);
+
+	while (offset < spray->byte_count) {
+		byte buffer[1 + 2 + 4 + 2 + spraynet_chunk_bytes];
+		sizebuf_t msg;
+		int chunk = min(spraynet_chunk_bytes, spray->byte_count - offset);
+
+		memset(&msg, 0, sizeof(msg));
+		msg.data = buffer;
+		msg.maxsize = sizeof(buffer);
+		MSG_WriteByte(&msg, spraynet_pixels);
+		MSG_WriteShort(&msg, spray->id);
+		MSG_WriteLong(&msg, offset);
+		MSG_WriteShort(&msg, chunk);
+		SZ_Write(&msg, spray->pixels + offset, chunk);
+		SV_SprayRecordQueueBlock(msg.data, msg.cursize);
+		offset += chunk;
+	}
 }
 
 static void SV_SprayRecordClearOne(int id)
@@ -670,7 +846,7 @@ static void SV_SpraySendAcceptFlags(client_t *client, int local_id, int server_i
 
 static void SV_SpraySendAccept(client_t *client, int local_id, int server_id)
 {
-	SV_SpraySendAcceptFlags(client, local_id, server_id, spraynet_accept_need_pixels);
+	SV_SpraySendAcceptFlags(client, local_id, server_id, spraynet_accept_need_pixels | spraynet_accept_pending);
 }
 
 static void SV_SpraySendDeny(client_t *client, int local_id)
@@ -740,7 +916,88 @@ void SV_SpraysNewMap(void)
 	memset(sv_spray_client_hash_counts, 0, sizeof(sv_spray_client_hash_counts));
 	memset(sv_spray_last_new_image_time, 0, sizeof(sv_spray_last_new_image_time));
 	SV_SprayRecordQueueClear();
+	sv_spray_image_next_evict = 0;
 	sv_spray_next_id = 1;
+}
+
+void SV_SpraysDropClient(client_t *client)
+{
+	int client_index;
+
+	if (!client) {
+		return;
+	}
+
+	client_index = SV_SprayClientIndex(client);
+	if (client_index < 0 || client_index >= MAX_CLIENTS) {
+		return;
+	}
+
+	memset(&sv_spray_uploads[client_index], 0, sizeof(sv_spray_uploads[client_index]));
+	memset(&sv_spray_sendqueues[client_index], 0, sizeof(sv_spray_sendqueues[client_index]));
+	memset(sv_spray_client_hashes[client_index], 0, sizeof(sv_spray_client_hashes[client_index]));
+	sv_spray_client_hash_counts[client_index] = 0;
+	sv_spray_last_new_image_time[client_index] = 0;
+}
+
+// Emit one snapshot block only after frame capacity has been checked. A
+// snapshot can contain 64 unique images without fitting in the event queue.
+static qbool SV_SprayRecordSnapshotBlock(void)
+{
+	byte buffer[1 + 2 + 4 + 2 + spraynet_chunk_bytes];
+	sv_spray_t *spray;
+	sizebuf_t msg;
+	int chunk, len;
+
+	if (sv_spray_record_snapshot_clear) {
+		byte sub = spraynet_clear_all;
+		if (!SV_SprayRecordHiddenBlock(&sub, 1)) {
+			return false;
+		}
+		sv_spray_record_snapshot_clear = false;
+		return true;
+	}
+	while (sv_spray_record_snapshot_index < SV_MAX_SPRAYS
+		&& !sv_spray_record_snapshot[sv_spray_record_snapshot_index].active) {
+		++sv_spray_record_snapshot_index;
+	}
+	if (sv_spray_record_snapshot_index == SV_MAX_SPRAYS) {
+		sv_spray_record_snapshot_active = false;
+		return true;
+	}
+	spray = &sv_spray_record_snapshot[sv_spray_record_snapshot_index];
+	if (sv_spray_record_snapshot_offset < 0) {
+		len = SV_SprayBuildBeginPayload(spray, true, buffer, sizeof(buffer));
+		if (!SV_SprayRecordHiddenBlock(buffer, len)) {
+			return false;
+		}
+		if (SV_SprayHashInList(sv_spray_snapshot_written, sv_spray_snapshot_written_count, spray->hash)) {
+			++sv_spray_record_snapshot_index;
+		}
+		else {
+			sv_spray_record_snapshot_offset = 0;
+		}
+		return true;
+	}
+	chunk = min(spraynet_chunk_bytes, spray->byte_count - sv_spray_record_snapshot_offset);
+	memset(&msg, 0, sizeof(msg));
+	msg.data = buffer;
+	msg.maxsize = sizeof(buffer);
+	MSG_WriteByte(&msg, spraynet_pixels);
+	MSG_WriteShort(&msg, spray->id);
+	MSG_WriteLong(&msg, sv_spray_record_snapshot_offset);
+	MSG_WriteShort(&msg, chunk);
+	SZ_Write(&msg, spray->pixels + sv_spray_record_snapshot_offset, chunk);
+	if (!SV_SprayRecordHiddenBlock(msg.data, msg.cursize)) {
+		return false;
+	}
+	sv_spray_record_snapshot_offset += chunk;
+	if (sv_spray_record_snapshot_offset == spray->byte_count) {
+		sv_spray_snapshot_written[sv_spray_snapshot_written_count++] = spray->hash;
+		++sv_spray_record_snapshot_index;
+		sv_spray_record_snapshot_offset = -1;
+	}
+	return true;
 }
 
 void SV_SpraysRecordPending(void)
@@ -755,6 +1012,12 @@ void SV_SpraysRecordPending(void)
 		return;
 	}
 
+	while (budget > 0 && sv_spray_record_snapshot_active) {
+		if (!SV_SprayRecordSnapshotBlock()) {
+			return;
+		}
+		--budget;
+	}
 	while (budget > 0 && sv_spray_record_count > 0) {
 		sv_spray_record_block_t *block = &sv_spray_record_queue[sv_spray_record_head];
 
@@ -779,15 +1042,47 @@ void SV_SpraysRecordPending(void)
 
 void SV_SpraysRecordExisting(void)
 {
-	int i;
+	unsigned long long written_hashes[SV_MAX_SPRAYS];
+	int written_count = 0;
+	int i, j;
 
 	if (!sv.mvdrecording) {
 		return;
 	}
 
+	// Write directly to the current initial-gamestate target (respecting
+	// singledest) and deduplicate pixels per hash within the snapshot so
+	// mid-map recording and QTV joins get all active sprays without queue
+	// overflow or duplicating identical textures.
 	for (i = 0; i < SV_MAX_SPRAYS; ++i) {
-		SV_SprayRecordPlacement(&sv_sprays[i], true);
+		qbool have_hash = false;
+
+		if (!sv_sprays[i].active) {
+			continue;
+		}
+
+		for (j = 0; j < written_count; ++j) {
+			if (written_hashes[j] == sv_sprays[i].hash) {
+				have_hash = true;
+				break;
+			}
+		}
+
+		SV_SprayRecordPlacementDirect(&sv_sprays[i], true, !have_hash);
+		if (!have_hash && written_count < SV_MAX_SPRAYS) {
+			written_hashes[written_count++] = sv_sprays[i].hash;
+		}
 	}
+	if (demo.dest && demo.dest->nextdest) {
+		SV_SprayRecordResync();
+	}
+	else {
+		SV_SprayRecordQueueClear();
+		for (i = 0; i < written_count; ++i) {
+			SV_SprayRecordRememberHash(written_hashes[i]);
+		}
+	}
+
 }
 
 void SV_SpraysSendExisting(client_t *client)
@@ -948,15 +1243,18 @@ static void SV_SprayFinalize(client_t *client, const sv_spray_upload_t *upload, 
 	// to the same authoritative server id and placement.
 	SV_SprayBroadcast(spray);
 	SV_SprayRecordPlacement(spray, false);
+	// Store may have evicted an older id. Accept after that clear, but before
+	// the mod can immediately remove this new placement from its callback.
+	SV_SpraySendAcceptFlags(client, upload->local_id, spray->id, 0);
 	SV_SprayModPlaced(client, spray);
 }
 
 static void SV_SpraysParseBegin(client_t *client)
 {
-	int local_id = MSG_ReadShort();
+	int local_id = (unsigned short)MSG_ReadShort();
 	unsigned long long hash = SV_SprayReadHash();
-	int width = MSG_ReadShort();
-	int height = MSG_ReadShort();
+	int width = (unsigned short)MSG_ReadShort();
+	int height = (unsigned short)MSG_ReadShort();
 	int byte_count = MSG_ReadLong();
 	vec3_t origin, right, up;
 	float half_width, half_height;
@@ -977,7 +1275,28 @@ static void SV_SpraysParseBegin(client_t *client)
 	half_height = MSG_ReadFloat();
 	alpha = MSG_ReadFloat();
 
-	if (!SV_SprayClientSupports(client) || !SV_SprayValidImageSize(width, height, byte_count) || half_width <= 0 || half_width > 4096 || half_height <= 0 || half_height > 4096 || !SV_SprayValidAlpha(alpha)) {
+	if (msg_badread) {
+		memset(upload, 0, sizeof(*upload));
+		return;
+	}
+
+	if (client->state != cs_spawned || !SV_SprayClientSupports(client)
+			|| !SV_SprayValidImageSize(width, height, byte_count)
+			|| !SV_SprayValidVec3(origin) || !SV_SprayValidVec3(right) || !SV_SprayValidVec3(up)
+			|| !SV_SprayValidHalfSize(half_width) || !SV_SprayValidHalfSize(half_height)
+			|| !SV_SprayValidAlpha(alpha)) {
+		SV_SpraySendDeny(client, local_id);
+		memset(upload, 0, sizeof(*upload));
+		return;
+	}
+
+	cached = SV_SprayImageFind(hash);
+	if (!cached && !SV_SprayNewImageAllowed(client, false)) {
+		SV_SpraySendDeny(client, local_id);
+		memset(upload, 0, sizeof(*upload));
+		return;
+	}
+	if (!SV_SprayValidPlacement(client, origin, right, up, half_width, half_height)) {
 		SV_SpraySendDeny(client, local_id);
 		memset(upload, 0, sizeof(*upload));
 		return;
@@ -994,7 +1313,7 @@ static void SV_SpraysParseBegin(client_t *client)
 	memset(upload, 0, sizeof(*upload));
 	upload->active = true;
 	upload->accepted = true;
-	upload->local_id = local_id;
+	upload->local_id = (unsigned short)local_id;
 	upload->server_id = SV_SprayAllocId();
 	upload->hash = hash;
 	upload->width = width;
@@ -1007,6 +1326,7 @@ static void SV_SpraysParseBegin(client_t *client)
 	upload->half_height = half_height;
 	upload->alpha = alpha;
 
+	// Re-check cache after mod callback in case the mod interacted with sprays.
 	cached = SV_SprayImageFind(hash);
 	if (cached) {
 		// A hash hit means MVDSV already has canonical dimensions and pixels.
@@ -1017,14 +1337,13 @@ static void SV_SpraysParseBegin(client_t *client)
 		upload->byte_count = cached->byte_count;
 		// The server already has the image bytes. Accept with no-pixels-needed;
 		// the sender can render placement-only from its own local image cache.
-		SV_SpraySendAcceptFlags(client, local_id, upload->server_id, 0);
 		SV_SprayClientRememberHash(client, hash);
 		SV_SprayFinalize(client, upload, cached->pixels);
 		memset(upload, 0, sizeof(*upload));
 		return;
 	}
 
-	if (!SV_SprayNewImageAllowed(client)) {
+	if (!SV_SprayNewImageAllowed(client, true)) {
 		SV_SpraySendDeny(client, local_id);
 		memset(upload, 0, sizeof(*upload));
 		return;
@@ -1035,19 +1354,32 @@ static void SV_SpraysParseBegin(client_t *client)
 
 static void SV_SpraysParsePixels(client_t *client)
 {
-	int local_id = MSG_ReadShort();
+	int local_id = (unsigned short)MSG_ReadShort();
 	int offset = MSG_ReadLong();
-	int len = MSG_ReadShort();
+	int len = (unsigned short)MSG_ReadShort();
 	sv_spray_upload_t *upload = &sv_spray_uploads[client - svs.clients];
 
-	if (len < 0 || offset < 0 || !upload->active || !upload->accepted || offset + len > upload->byte_count || upload->local_id != local_id || offset != upload->received) {
-		MSG_ReadSkip(max(0, len));
-		SV_SpraySendDeny(client, local_id);
+	if (msg_badread) {
+		memset(upload, 0, sizeof(*upload));
+		return;
+	}
+
+	if (client->state != cs_spawned || len <= 0 || len > spraynet_chunk_bytes || offset < 0
+			|| !upload->active || !upload->accepted || upload->local_id != local_id
+			|| offset != upload->received || len > upload->byte_count - offset) {
+		MSG_ReadSkip(len);
+		if (!msg_badread) {
+			SV_SpraySendDeny(client, local_id);
+		}
 		memset(upload, 0, sizeof(*upload));
 		return;
 	}
 
 	MSG_ReadData(upload->pixels + offset, len);
+	if (msg_badread) {
+		memset(upload, 0, sizeof(*upload));
+		return;
+	}
 	upload->received = offset + len;
 
 	if (upload->received == upload->byte_count) {
@@ -1083,6 +1415,10 @@ static void SV_SpraysParsePixels(client_t *client)
 void SV_SpraysParseClientMessage(client_t *client)
 {
 	int sub = MSG_ReadByte();
+
+	if (msg_badread) {
+		return;
+	}
 
 	switch (sub) {
 	case spraynet_begin:

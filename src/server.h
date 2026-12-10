@@ -1183,6 +1183,7 @@ void SV_ClearReliable (client_t *cl); // clear cl->netchan.message and backbuf
 
 #ifdef MVD_PEXT1_SPRAYS
 void SV_SpraysNewMap(void);
+void SV_SpraysDropClient(client_t *client);
 void SV_SpraysRecordPending(void);
 void SV_SpraysRecordExisting(void);
 void SV_SpraysSendExisting(client_t *client);
@@ -1210,6 +1211,7 @@ void MVD_PlayerReset(int player);
 qbool MVDWrite_Begin(byte type, int to, int size);
 qbool MVDWrite_HiddenBlockBegin(int length);
 qbool MVDWrite_HiddenBlock(const void* data, int length);
+void SV_WriteRecordMVDHiddenBlock(unsigned short type_id, const void *payload, int payload_len);
 
 void SV_MVD_Record_f (void);
 void SV_MVDEasyRecord_f (void);

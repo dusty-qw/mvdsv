@@ -434,6 +434,9 @@ void SV_DropClient(client_t* drop)
 {
 	SV_RD_ClearClient(drop);
 	SV_ClearEntityHistory(drop);
+#ifdef MVD_PEXT1_SPRAYS
+	SV_SpraysDropClient(drop);
+#endif
 	//bliP: cuff, mute ->
 	SV_SavePenaltyFilter (drop, ft_mute, drop->lockedtill);
 	SV_SavePenaltyFilter (drop, ft_cuff, drop->cuff_time);

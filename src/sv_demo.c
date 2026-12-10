@@ -1386,6 +1386,34 @@ qbool SV_MVD_WriteRDMessage(sizebuf_t *msg, qbool initial)
 	return MVD_WriteMessage(msg, 0);
 }
 
+void SV_WriteRecordMVDHiddenBlock(unsigned short type_id, const void *payload, int payload_len)
+{
+	byte c;
+	int zero = 0;
+	int msg_len;
+	int block_len;
+	unsigned short block_type;
+
+	if (!sv.mvdrecording || payload_len <= 0)
+		return;
+
+	c = 0;
+	DemoWrite(&c, sizeof(c));
+
+	c = dem_multiple;
+	DemoWrite(&c, sizeof(c));
+	DemoWrite(&zero, sizeof(zero));
+
+	msg_len = LittleLong(sizeof_mvdhidden_block_header_t_range0 + payload_len);
+	DemoWrite(&msg_len, sizeof(msg_len));
+
+	block_len = LittleLong(payload_len);
+	block_type = LittleShort(type_id);
+	DemoWrite(&block_len, sizeof(block_len));
+	DemoWrite(&block_type, sizeof(block_type));
+	DemoWrite((void *)payload, payload_len);
+}
+
 /*
 ====================
 SV_WriteRecordMVDStatsMessage
@@ -2134,12 +2162,10 @@ void SV_MVD_SendInitialGamestate(mvddest_t* dest)
 }
 
 #ifdef MVD_PEXT1_SPRAYS
-	if (!dest) {
-		// Recording can start after sprays already exist on the map. Seed the
-		// demo with full spray payloads so playback never depends on live
-		// server/client image caches from before recording began.
-		SV_SpraysRecordExisting();
-	}
+	// Recording or QTV can start after sprays already exist on the map.
+	// Write existing sprays directly to the current initial-gamestate target
+	// (respecting singledest) so playback never depends on prior cache state.
+	SV_SpraysRecordExisting();
 #endif
 
 	// above stats writing must clear buffer
